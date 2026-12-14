@@ -36,9 +36,19 @@ embedded = true
 # variant id out of the Shopify admin by hand, and a typo fails silently.
 # Read-only, and the app never writes to the catalogue.
 #
+# write_publications puts a published event on the Online Store sales channel.
+# productSet creates the product but leaves it on no channel, so without this
+# the product exists and nobody can buy it. (write_* includes read_*, which the
+# lookup of the Online Store publication needs.)
+#
+# write_inventory seeds each ticket type's capacity as the variant's opening
+# stock. It is also what lets the app read the shop's location - the `location`
+# query needs read_inventory or read_locations - and without a location the
+# variant is created at zero with DENY, i.e. sold out on arrival.
+#
 # Add later, only alongside the feature that needs it:
 #   write_app_proxy  - to serve a ticket page under the merchant's own domain
-scopes = "read_orders,read_products,write_products"
+scopes = "read_orders,read_products,write_products,write_publications,write_inventory"
 
 # false enables Shopify managed installation: Shopify performs the install and
 # any scope updates on `shopify app deploy`, with no OAuth redirect to implement.

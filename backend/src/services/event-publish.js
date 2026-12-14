@@ -119,19 +119,72 @@ function handleFor(event) {
   return `admit-event-${event.id}`;
 }
 
-/** Naive local timestamps, formatted the way a metafield of type date_time wants. */
-function isoish(value) {
-  if (!value) return null;
-  return String(value).replace(' ', 'T').slice(0, 19);
+const DEFAULT_TIMEZONE = 'America/Chicago';
+
+/** Minutes the zone is ahead of UTC at a given instant (DST-aware). */
+function zoneOffsetMinutes(instantMs, timeZone) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone, hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(new Date(instantMs));
+  const get = (type) => Number(parts.find((p) => p.type === type).value);
+  const wall = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
+  return Math.round((wall - instantMs) / 60000);
 }
 
-function metafieldsFor(event) {
+/**
+ * starts_at is a naive local time in the shop's own timezone. A date_time
+ * metafield sent without an offset is read as UTC, so a 7pm show in Chicago
+ * landed on the storefront as 1pm. Attach the shop's offset for that date.
+ */
+function isoish(value, timeZone = DEFAULT_TIMEZONE) {
+  if (!value) return null;
+  const naive = String(value).replace(' ', 'T').slice(0, 19);
+  const m = naive.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return naive;
+  const [, y, mo, d, h, mi, sec] = m.map(Number);
+  const asUtc = Date.UTC(y, mo - 1, d, h, mi, sec || 0);
+
+  let zone = timeZone;
+  try { new Intl.DateTimeFormat('en-US', { timeZone: zone }); } catch { zone = DEFAULT_TIMEZONE; }
+  // Second pass settles the offset when the first guess straddles a DST change.
+  let offset = zoneOffsetMinutes(asUtc, zone);
+  offset = zoneOffsetMinutes(asUtc - offset * 60000, zone);
+
+  const sign = offset < 0 ? '-' : '+';
+  const abs = Math.abs(offset);
+  const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+  const mm = String(abs % 60).padStart(2, '0');
+  const base = m[6] ? naive : `${naive}:00`;
+  return `${base}${sign}${hh}:${mm}`;
+}
+
+const escapeHtml = (text) => text
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+/**
+ * The event form is a plain textarea, but descriptionHtml is HTML - sent raw,
+ * line breaks collapse and a two-line lineup renders as one run-on line.
+ * Anything that already contains tags is passed through untouched.
+ */
+function descriptionToHtml(text) {
+  if (!text) return '';
+  const value = String(text).trim();
+  if (/<[a-z][\s\S]*>/i.test(value)) return value;
+  return value
+    .split(/\r?\n\s*\r?\n/)
+    .map((para) => `<p>${escapeHtml(para.trim()).replace(/\r?\n/g, '<br>')}</p>`)
+    .join('\n');
+}
+
+function metafieldsFor(event, timeZone = DEFAULT_TIMEZONE) {
   const fields = [
     { namespace: NAMESPACE, key: 'event_id', type: 'single_line_text_field', value: String(event.id) },
-    { namespace: NAMESPACE, key: 'starts_at', type: 'date_time', value: isoish(event.starts_at) },
+    { namespace: NAMESPACE, key: 'starts_at', type: 'date_time', value: isoish(event.starts_at, timeZone) },
   ];
   if (event.ends_at) {
-    fields.push({ namespace: NAMESPACE, key: 'ends_at', type: 'date_time', value: isoish(event.ends_at) });
+    fields.push({ namespace: NAMESPACE, key: 'ends_at', type: 'date_time', value: isoish(event.ends_at, timeZone) });
   }
   if (event.location) {
     fields.push({ namespace: NAMESPACE, key: 'location', type: 'single_line_text_field', value: event.location });
@@ -144,7 +197,9 @@ function metafieldsFor(event) {
  * @param {Array} ticketTypes  every type the event has, in display order
  * @param {object} options     { collectionIds, status }
  */
-function buildProductInput(event, ticketTypes, { collectionIds = [], status, locationId = null } = {}) {
+function buildProductInput(event, ticketTypes, {
+  collectionIds = [], status, locationId = null, timeZone = DEFAULT_TIMEZONE,
+} = {}) {
   const sellable = ticketTypes.filter((t) => t.active !== false);
   if (sellable.length === 0) {
     throw new Error('An event needs at least one active ticket type before it can be published.');
@@ -193,7 +248,7 @@ function buildProductInput(event, ticketTypes, { collectionIds = [], status, loc
   return {
     handle: handleFor(event),
     title: event.name,
-    descriptionHtml: event.description || '',
+    descriptionHtml: descriptionToHtml(event.description),
     status: status || (event.active === false ? 'DRAFT' : 'ACTIVE'),
     productType: 'Event Ticket',
     // 'event' is what puts the product in the store's Events collection - it is
@@ -207,7 +262,7 @@ function buildProductInput(event, ticketTypes, { collectionIds = [], status, loc
       values: variants.map((v) => ({ name: v.optionValues[0].name })),
     }],
     variants,
-    metafields: metafieldsFor(event),
+    metafields: metafieldsFor(event, timeZone),
     ...(collectionIds.length ? { collections: collectionIds } : {}),
   };
 }
@@ -222,7 +277,11 @@ async function loadEvent(shopId, eventId) {
     `SELECT * FROM event_ticket_types WHERE event_id = $1 AND shop_id = $2 ORDER BY sort_order, id`,
     [eventId, shopId]
   )).rows;
-  return { event, ticketTypes };
+
+  const settings = (await db.query(
+    'SELECT timezone FROM settings WHERE shop_id = $1', [shopId]
+  )).rows[0];
+  return { event, ticketTypes, timeZone: settings?.timezone || DEFAULT_TIMEZONE };
 }
 
 /**
@@ -252,7 +311,7 @@ async function recordVariantIds(shopId, ticketTypes, variantNodes) {
 async function publishEvent(shopId, eventId, { collectionIds = [], status } = {}) {
   const loaded = await loadEvent(shopId, eventId);
   if (!loaded) return null;
-  const { event, ticketTypes } = loaded;
+  const { event, ticketTypes, timeZone } = loaded;
 
   // Without these, the metafields are written but the theme cannot read them,
   // so every event would render with no date and nothing would say why.
@@ -262,7 +321,13 @@ async function publishEvent(shopId, eventId, { collectionIds = [], status } = {}
   const needsLocation = ticketTypes.some((t) => t.active !== false && !t.shopify_variant_id && t.capacity != null);
   const locationId = needsLocation ? await primaryLocationId(shopId) : null;
 
-  const input = buildProductInput(event, ticketTypes, { collectionIds, status, locationId });
+  const input = buildProductInput(event, ticketTypes, { collectionIds, status, locationId, timeZone });
+
+  // Without a location the new variants are created at zero with DENY - sold
+  // out the moment they go live. That used to be a console.warn nobody saw.
+  const stockWarning = needsLocation && !locationId
+    ? "Ticket stock wasn't set (couldn't read the shop's location), so Shopify shows these tickets as sold out - set the quantity on the product in Shopify."
+    : null;
 
   let data;
   try {
@@ -310,7 +375,8 @@ async function publishEvent(shopId, eventId, { collectionIds = [], status } = {}
             publish_error = $3, updated_at = NOW()
       WHERE id = $4 AND shop_id = $5
       RETURNING *`,
-    [gid.toNumeric(product.id), product.handle, onlineStoreError, eventId, shopId]
+    [gid.toNumeric(product.id), product.handle,
+      [onlineStoreError, stockWarning].filter(Boolean).join(' ') || null, eventId, shopId]
   );
 
   return {
@@ -333,10 +399,10 @@ async function publishEvent(shopId, eventId, { collectionIds = [], status } = {}
 async function unpublishEvent(shopId, eventId) {
   const loaded = await loadEvent(shopId, eventId);
   if (!loaded) return null;
-  const { event, ticketTypes } = loaded;
+  const { event, ticketTypes, timeZone } = loaded;
   if (!event.published_at) return { event, product: null, alreadyUnpublished: true };
 
-  const input = buildProductInput(event, ticketTypes, { status: 'DRAFT' });
+  const input = buildProductInput(event, ticketTypes, { status: 'DRAFT', timeZone });
   const data = await forShop(shopId, PUBLISH_MUTATION, {
     input,
     identifier: event.shopify_product_id
@@ -358,6 +424,8 @@ module.exports = {
   unpublishEvent,
   buildProductInput,
   metafieldsFor,
+  isoish,
+  descriptionToHtml,
   NAMESPACE,
   OPTION_NAME,
   PUBLISH_MUTATION,
