@@ -136,6 +136,12 @@ async function api(path, { method = 'GET', body, token, headers = {} } = {}) {
   });
   check('  ...and cannot be logged into', r.status === 400 || r.status === 401, `${r.status} ${r.raw}`);
 
+  r = await api('/api/auth/verifier-login', {
+    method: 'POST',
+    body: { username: 'shopify:4242@sec-shop.myshopify.com', password: '' },
+  });
+  check('  ...including through the scanner login', r.status === 400 || r.status === 401, `${r.status} ${r.raw}`);
+
   r = await api('/api/events', { token: sessionToken() });
   const shopifyUsers2 = await q("SELECT id FROM users WHERE username LIKE 'shopify:%'");
   check('a second request reuses the same identity, not a new row', shopifyUsers2.length === 1,
@@ -155,6 +161,20 @@ async function api(path, { method = 'GET', body, token, headers = {} } = {}) {
 
   r = await api('/api/events');
   check('no token at all is still rejected', r.status === 401, `${r.status}`);
+
+  // Admins and superadmins can sign in to the scanner app as well as door staff.
+  for (const username of ['door', 'admin', 'super']) {
+    r = await api('/api/auth/verifier-login', {
+      method: 'POST',
+      body: { username, password: 'correct-horse' },
+    });
+    check(`'${username}' can sign in to the scanner`, r.status === 200 && !!r.body?.token, `${r.status} ${r.raw}`);
+  }
+  r = await api('/api/auth/verifier-login', {
+    method: 'POST',
+    body: { username: 'admin', password: 'wrong' },
+  });
+  check('  ...but not with the wrong password', r.status === 401, `${r.status}`);
 
   // -------------------------------------------------------------------------
   console.log('\n2. door staff cannot administer the event');

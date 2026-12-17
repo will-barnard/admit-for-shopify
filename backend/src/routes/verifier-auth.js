@@ -5,15 +5,19 @@ const jwt = require('jsonwebtoken');
 const pool = require('../config/database');
 const { loginAttemptLimiter } = require('../middleware/rate-limit');
 
+const SCANNER_ROLES = ['verifier', 'admin', 'superadmin'];
+
 // Verifier login endpoint
 router.post('/verifier-login', loginAttemptLimiter, async (req, res) => {
   try {
     const { username, password } = req.body;
 
-    // Query user with role check
+    // Door staff, plus admins and superadmins so the people running the event
+    // can cover the door without a separate verifier account. The scan endpoint
+    // (GET /api/verify/:uuid) already accepts any signed-in role.
     const result = await pool.query(
-      'SELECT * FROM users WHERE username = $1 AND role = $2',
-      [username, 'verifier']
+      'SELECT id, username, password, role FROM users WHERE username = $1 AND role = ANY($2)',
+      [username, SCANNER_ROLES]
     );
 
     if (result.rows.length === 0) {
