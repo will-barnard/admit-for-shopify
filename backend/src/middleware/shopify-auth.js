@@ -1,9 +1,26 @@
 const { verifySessionToken, extractSessionToken } = require('../shopify/session-token');
 const { exchangeToken } = require('../shopify/token-exchange');
-const { isConfigured } = require('../shopify/config');
+const { isConfigured, missingScopes } = require('../shopify/config');
 const { upsertShop, getShopByDomain } = require('../shopify/shops');
 const { ensureWebhooksForDomain } = require('../shopify/webhooks-registration');
 const { resolveShopifyUser } = require('../shopify/users');
+
+/**
+ * A token that is missing scopes is re-exchanged, but at most this often per
+ * shop. If Shopify itself has not granted the new scopes yet (the app version
+ * was not released, or the merchant has not approved it), exchanging again
+ * returns the same short token - retrying on every request would add a round
+ * trip to Shopify to each one and change nothing.
+ */
+const SCOPE_RETRY_MS = 10 * 60 * 1000;
+const lastScopeRefresh = new Map(); // shop domain -> ms timestamp
+
+function shouldRefreshForScopes(domain, now = Date.now()) {
+  const last = lastScopeRefresh.get(domain);
+  if (last && now - last < SCOPE_RETRY_MS) return false;
+  lastScopeRefresh.set(domain, now);
+  return true;
+}
 
 /**
  * Authenticate an embedded-admin request using a Shopify App Bridge session
@@ -54,9 +71,23 @@ async function shopifyAuth(req, res, next) {
 
   // Managed installation means there is no OAuth callback to hang this off, so
   // the first authenticated request is where the offline token gets minted.
+  //
+  // It is also where a stale token gets replaced. A token carries the scopes
+  // that were granted when it was minted and never gains new ones: adding a
+  // scope to shopify.app.toml and approving it in the store does nothing for a
+  // token already stored. This used to only exchange when there was no token
+  // at all, so a shop installed before write_inventory was added kept a token
+  // that could not read its own location, and every publish came up sold out.
   try {
     const shop = await getShopByDomain(verified.shopDomain);
-    if (!shop || !shop.access_token || shop.uninstalled_at) {
+    const isNewInstall = !shop || !shop.access_token || shop.uninstalled_at;
+    const missing = isNewInstall ? [] : missingScopes(shop.scopes);
+    const refreshForScopes = missing.length > 0 && shouldRefreshForScopes(verified.shopDomain);
+
+    if (isNewInstall || refreshForScopes) {
+      if (refreshForScopes) {
+        console.log(`Stored token for ${verified.shopDomain} is missing ${missing.join(', ')} - exchanging for a new one`);
+      }
       const exchanged = await exchangeToken(verified.shopDomain, token);
       await upsertShop({
         domain: verified.shopDomain,
@@ -68,6 +99,15 @@ async function shopifyAuth(req, res, next) {
       });
       console.log(`Stored offline access token for ${verified.shopDomain}`);
 
+      const stillMissing = missingScopes(exchanged.scopes);
+      if (stillMissing.length) {
+        console.warn(
+          `Shopify has not granted ${stillMissing.join(', ')} to ${verified.shopDomain}. ` +
+          'Release an app version with these scopes and approve it in the store; ' +
+          `the app will pick them up within ${SCOPE_RETRY_MS / 60000} minutes of the next visit.`
+        );
+      }
+
       // shopify.app.toml's [webhooks] block only reaches Shopify via
       // `shopify app deploy`, which this project doesn't use - so a fresh
       // install has an access token but no subscriptions and would never see
@@ -76,9 +116,11 @@ async function shopifyAuth(req, res, next) {
       // embedded admin's first load, and a slow Shopify API call here
       // shouldn't hold that up - failures are logged and retried on the next
       // boot's ensureWebhooksForAllShops() regardless.
-      ensureWebhooksForDomain(verified.shopDomain).catch((error) => {
-        console.error(`Could not register webhooks for ${verified.shopDomain}:`, error.message);
-      });
+      if (isNewInstall) {
+        ensureWebhooksForDomain(verified.shopDomain).catch((error) => {
+          console.error(`Could not register webhooks for ${verified.shopDomain}:`, error.message);
+        });
+      }
     }
   } catch (error) {
     // Don't fail the request: the app is useful without an Admin API token,
@@ -90,3 +132,5 @@ async function shopifyAuth(req, res, next) {
 }
 
 module.exports = shopifyAuth;
+// Tests only: forget when each shop was last refreshed.
+module.exports.resetScopeRefresh = () => lastScopeRefresh.clear();

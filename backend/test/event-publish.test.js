@@ -73,6 +73,7 @@ let nextVariantId = 8000;
 let respondWith = null; // override for a single call
 const definedKeys = [];
 const channelPublishes = [];
+let denyLocation = false; // simulate a token without the inventory/location scope
 
 // A publish now makes several calls - definitions, location, productSet,
 // channel - so "the last call" is no longer the one under test.
@@ -85,6 +86,12 @@ adminApi.setTransport(async (url, body, headers) => {
   }
 
   if (/AdmitPrimaryLocation/.test(body.query)) {
+    if (denyLocation) {
+      return { status: 200, data: { errors: [{
+        message: 'Access denied for location field. Required access: `read_locations` access scope.',
+        extensions: { code: 'ACCESS_DENIED' },
+      }] } };
+    }
     return { status: 200, data: { data: { location: { id: 'gid://shopify/Location/7', name: 'Shop' } } } };
   }
   if (/AdmitDefineMetafield/.test(body.query)) {
@@ -456,6 +463,42 @@ adminApi.setTransport(async (url, body, headers) => {
   await api(`/api/events/${freshEvent.body.id}/unpublish`, { method: 'POST' });
   check('taking an event down does not re-publish it to the channel',
     channelPublishes.length === downBefore, String(channelPublishes.length - downBefore));
+
+  // -------------------------------------------------------------------------
+  console.log('\n11. a publish that works with a warning is not reported as a failure');
+
+  const noStock = await api('/api/events', { method: 'POST', body: {
+    name: 'No location', starts_at: '2027-06-06 20:00',
+    ticket_types: [{ name: 'Entry', price: '10.00', capacity: 50 }],
+  } });
+  denyLocation = true;
+  r = await api(`/api/events/${noStock.body.id}/publish`, { method: 'POST' });
+  denyLocation = false;
+  check('the publish still succeeds', r.status === 200, `${r.status} ${r.raw}`);
+  let row = (await q('SELECT publish_error, publish_warning FROM events WHERE id = $1', [noStock.body.id]))[0];
+  check('  ...with no publish_error', row.publish_error === null, String(row.publish_error));
+  check('  ...and a warning that stock was not set', /Ticket stock wasn't set/.test(row.publish_warning || ''),
+    String(row.publish_warning));
+  check('  ...quoting Shopify\'s reason, not raw JSON',
+    /Access denied for location field/.test(row.publish_warning || '') && !/extensions/.test(row.publish_warning || ''),
+    String(row.publish_warning));
+  check('  ...returned to the caller too', r.body.event?.publish_warning === row.publish_warning);
+
+  r = await api(`/api/events/${noStock.body.id}/publish-warning/dismiss`, { method: 'POST' });
+  row = (await q('SELECT publish_warning FROM events WHERE id = $1', [noStock.body.id]))[0];
+  check('the warning can be dismissed', r.status === 200 && row.publish_warning === null,
+    `${r.status} ${row.publish_warning}`);
+  r = await api(`/api/events/${noStock.body.id}/publish-warning/dismiss`, { method: 'POST', shopDomain: 'other.myshopify.com' });
+  check('  ...but not by another shop', r.status === 404, `${r.status}`);
+
+  // A real refusal still lands in publish_error.
+  respondWith = { status: 200, data: { data: { productSet: { product: null, userErrors: [
+    { field: ['input', 'handle'], message: 'Handle is already taken' },
+  ] } } } };
+  r = await api(`/api/events/${noStock.body.id}/publish`, { method: 'POST' });
+  row = (await q('SELECT publish_error FROM events WHERE id = $1', [noStock.body.id]))[0];
+  check('a refused publish is still recorded as an error', r.status === 400 && /Handle is already taken/.test(row.publish_error || ''),
+    `${r.status} ${row.publish_error}`);
 
   console.log(`\n${pass} passed, ${fail} failed`);
   server.close();

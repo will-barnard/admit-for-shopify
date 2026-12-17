@@ -437,6 +437,23 @@ router.post('/:id/publish', authMiddleware, canManageEvents, async (req, res) =>
   }
 });
 
+// A publish warning describes something the merchant fixes in Shopify (e.g.
+// setting the stock by hand). Once they have, they clear it here - there is no
+// other way short of taking the event down and publishing it again.
+router.post('/:id/publish-warning/dismiss', authMiddleware, canManageEvents, async (req, res) => {
+  try {
+    const result = await db.query(
+      'UPDATE events SET publish_warning = NULL, updated_at = NOW() WHERE id = $1 AND shop_id = $2 RETURNING id',
+      [req.params.id, req.shopId]
+    );
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Event not found' });
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Error dismissing publish warning:', error.message);
+    res.status(500).json({ error: 'Failed to dismiss the warning' });
+  }
+});
+
 router.post('/:id/unpublish', authMiddleware, canManageEvents, async (req, res) => {
   try {
     const result = await eventPublish.unpublishEvent(req.shopId, req.params.id);

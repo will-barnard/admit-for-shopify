@@ -49,16 +49,30 @@ const PRIMARY_LOCATION_QUERY = `
  * needs a location to hold a number against, and the shop's default is the one
  * every store has.
  */
-async function primaryLocationId(shopId) {
+async function primaryLocation(shopId) {
   try {
     const data = await forShop(shopId, PRIMARY_LOCATION_QUERY, {});
-    return data?.location?.id || null;
+    const id = data?.location?.id || null;
+    return { id, reason: id ? null : 'Shopify returned no primary location' };
   } catch (error) {
     // Not fatal: without it the variant is still tracked, it just starts at
     // zero available and the count is set in Shopify.
-    console.warn('Could not read the primary location, publishing without an opening stock level:', error.message);
-    return null;
+    const reason = describeAdminError(error);
+    console.warn('Could not read the primary location, publishing without an opening stock level:', reason);
+    return { id: null, reason };
   }
+}
+
+/**
+ * Shopify's own words for why a call failed, short enough to show a merchant.
+ * AdminApiError's message embeds the raw GraphQL errors as JSON; the
+ * individual messages ("Access denied for location field. Required access:
+ * ...") are what actually says what is wrong.
+ */
+function describeAdminError(error) {
+  const messages = (error?.graphqlErrors || []).map((e) => e?.message).filter(Boolean);
+  if (messages.length) return messages.join('; ');
+  return error?.message || 'unknown error';
 }
 
 const ONLINE_STORE_QUERY = `
@@ -319,14 +333,16 @@ async function publishEvent(shopId, eventId, { collectionIds = [], status } = {}
 
   // Only needed when there is a new variant to seed.
   const needsLocation = ticketTypes.some((t) => t.active !== false && !t.shopify_variant_id && t.capacity != null);
-  const locationId = needsLocation ? await primaryLocationId(shopId) : null;
+  const location = needsLocation ? await primaryLocation(shopId) : { id: null, reason: null };
+  const locationId = location.id;
 
   const input = buildProductInput(event, ticketTypes, { collectionIds, status, locationId, timeZone });
 
   // Without a location the new variants are created at zero with DENY - sold
   // out the moment they go live. That used to be a console.warn nobody saw.
   const stockWarning = needsLocation && !locationId
-    ? "Ticket stock wasn't set (couldn't read the shop's location), so Shopify shows these tickets as sold out - set the quantity on the product in Shopify."
+    ? `Ticket stock wasn't set because the app couldn't read the shop's location (Shopify said: ${location.reason}). `
+      + 'New ticket types start at 0, so they show as sold out until you set the quantity on the product in Shopify.'
     : null;
 
   let data;
@@ -372,9 +388,12 @@ async function publishEvent(shopId, eventId, { collectionIds = [], status } = {}
   const saved = await db.query(
     `UPDATE events
         SET shopify_product_id = $1, shopify_handle = $2, published_at = NOW(),
-            publish_error = $3, updated_at = NOW()
+            publish_error = NULL, publish_warning = $3, updated_at = NOW()
       WHERE id = $4 AND shop_id = $5
       RETURNING *`,
+    // The publish went through, so these are warnings, not errors: the product
+    // exists, but something about it needs the merchant's attention. Kept in
+    // their own column so the admin does not label a working publish "failed".
     [gid.toNumeric(product.id), product.handle,
       [onlineStoreError, stockWarning].filter(Boolean).join(' ') || null, eventId, shopId]
   );
@@ -412,7 +431,9 @@ async function unpublishEvent(shopId, eventId) {
   assertNoUserErrors(data?.productSet, 'Unpublishing the event');
 
   const saved = await db.query(
-    'UPDATE events SET published_at = NULL, updated_at = NOW() WHERE id = $1 AND shop_id = $2 RETURNING *',
+    // A warning about the live product (stock, storefront) means nothing once
+    // it is taken down.
+    'UPDATE events SET published_at = NULL, publish_warning = NULL, updated_at = NOW() WHERE id = $1 AND shop_id = $2 RETURNING *',
     [eventId, shopId]
   );
   return { event: saved.rows[0], product: { status: data.productSet.product?.status } };

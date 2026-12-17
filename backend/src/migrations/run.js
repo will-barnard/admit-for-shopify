@@ -720,6 +720,27 @@ async function runMigrations() {
     console.log('\u2713 Event publishing columns ensured');
 
     // ------------------------------------------------------------------
+    // Publish warnings, separate from publish failures
+    //
+    // publish_error used to hold both: a real refusal from Shopify, and notes
+    // about a publish that worked ("stock wasn't set", "not on the Online
+    // Store"). The admin labelled all of it "Last publish failed". Warnings now
+    // live in publish_warning; existing ones are moved across by their wording,
+    // which only ever came from the success path in services/event-publish.js.
+    // Idempotent: once moved, publish_error is NULL and nothing matches.
+    // ------------------------------------------------------------------
+    await db.query(`
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS publish_warning TEXT;
+
+      UPDATE events
+         SET publish_warning = publish_error, publish_error = NULL
+       WHERE published_at IS NOT NULL
+         AND (publish_error LIKE 'Created, but not added to the Online Store%'
+              OR publish_error LIKE 'Ticket stock wasn''t set%');
+    `);
+    console.log('\u2713 Publish warning column ensured');
+
+    // ------------------------------------------------------------------
     // Day-of reminder emails
     //
     // One reminder per event, sent once, at a specified clock time on the

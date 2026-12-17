@@ -24,12 +24,15 @@ const SPEC = [
   { key: 'SHOPIFY_APP_CLIENT_SECRET', required: false, note: 'webhook HMAC + session tokens', requiredWith: 'SHOPIFY_APP_CLIENT_ID' },
   { key: 'SHOPIFY_APP_URL', required: false },
   { key: 'SHOPIFY_API_VERSION', required: false, note: "defaults to '2026-07'" },
-  { key: 'SHOPIFY_SCOPES', required: false, note: "defaults to 'read_orders'" },
   { key: 'SHOPIFY_API_KEY', required: false, note: 'legacy Shopify Flow shared secret' },
 
   { key: 'TRUST_PROXY_HOPS', required: false, note: "defaults to '2'; wrong value breaks login rate limiting by IP" },
   { key: 'BULK_EMAIL_INTERVAL_MS', required: false, note: "defaults to '6000' between bulk messages" },
   { key: 'EMAIL_DAILY_LIMIT', required: false, note: "defaults to '100' successful sends per shop per day" },
+];
+
+const RETIRED = [
+  { key: 'SHOPIFY_SCOPES', note: 'scopes come from shopify.app.toml (and REQUIRED_SCOPES in shopify/config.js)' },
 ];
 
 function reportEnvironment() {
@@ -54,6 +57,12 @@ function reportEnvironment() {
     } else {
       lines.push(`  unset   ${key}${note ? `  - ${note}` : ''}`);
     }
+  }
+
+  // Retired keys: still harmless if set, but say so rather than let someone
+  // think changing them does anything.
+  for (const { key, note } of RETIRED) {
+    if (process.env[key] !== undefined) lines.push(`  ignored ${key}  - no longer used; ${note}`);
   }
 
   console.log('Environment:');

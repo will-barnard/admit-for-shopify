@@ -122,9 +122,15 @@
             </div>
 
             <!-- A refusal from Shopify is recorded on the event so it is visible
-                 here rather than only in a server log. -->
+                 here rather than only in a server log. A warning is different:
+                 the publish worked, but something about the product needs a
+                 look (e.g. stock not set). -->
             <p v-if="event.publish_error" class="publish-error">
               Last publish failed: {{ event.publish_error }}
+            </p>
+            <p v-if="event.publish_warning" class="publish-warning">
+              Published, but needs attention: {{ event.publish_warning }}
+              <button class="link-button" @click.stop="dismissPublishWarning(event)">Dismiss</button>
             </p>
           </div>
           <div class="event-actions">
@@ -778,12 +784,24 @@ export default {
         const { data } = await axios.post(`/api/events/${event.id}/publish`);
         await loadEvents();
         const url = data.product?.onlineStoreUrl;
-        alert(`"${event.name}" is on the storefront${url ? `:\n${url}` : '.'}`);
+        const warning = data.event?.publish_warning;
+        alert(warning
+          ? `"${event.name}" was published, but needs attention:\n\n${warning}`
+          : `"${event.name}" is on the storefront${url ? `:\n${url}` : '.'}`);
       } catch (err) {
         alert(err.response?.data?.error || 'Could not publish this event');
         await loadEvents();
       } finally {
         publishing.value = null;
+      }
+    };
+
+    const dismissPublishWarning = async (event) => {
+      try {
+        await axios.post(`/api/events/${event.id}/publish-warning/dismiss`);
+        event.publish_warning = null;
+      } catch (err) {
+        alert(err.response?.data?.error || 'Could not dismiss the warning');
       }
     };
 
@@ -909,7 +927,7 @@ export default {
       embedded, picking, pickFor, adminProductUrl,
       openCreateModal, openEditModal, closeModal, saveEvent, deleteEvent,
       archiveEvent, unarchiveEvent, loadEvents,
-      publishing, publishEvent, unpublishEvent,
+      publishing, publishEvent, unpublishEvent, dismissPublishWarning,
       formatDate, formatWhen, onHasEndChanged, showChangePassword, handleLogout,
       reminderLabel, prettyTime, prettyDate, splitStamp,
       sendingReminder, sendReminderNow,
@@ -980,6 +998,8 @@ export default {
 .badge.published { background: #e8f0fe; color: #1a4fa0; }
 .badge.unpublished { background: #f3f3f3; color: #777; }
 .publish-error { margin: 8px 0 0; font-size: 12px; color: #c33; }
+.publish-warning { margin: 8px 0 0; padding: 6px 8px; font-size: 12px; color: #7a5200; background: #fff7e0; border: 1px solid #f3dfa6; border-radius: 4px; }
+.publish-warning .link-button { margin-left: 6px; padding: 0; border: none; background: none; color: #7a5200; text-decoration: underline; cursor: pointer; font-size: 12px; }
 .btn-publish { border-color: #c9d0f5; color: #3f4a8a; }
 .btn-publish:hover { background: #f0f2ff; }
 
